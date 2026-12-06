@@ -998,9 +998,17 @@
         if (task) {
           const prev = { ...task };
           task.status = "completed";
+          task.completed_at = fmtJalaliShort(tehran.isoDate);
           recordActivity(rawText, "complete_task", "tasks", task.id, prev, task);
           return `تکمیل وظیفه «${task.title}»`;
         }
+      }
+
+      if (t === "create_exam" && act.course && act.title) {
+        const bucket = ensureCourseBucket(String(act.course).trim());
+        const ex = { id: "ex-" + Date.now(), title: String(act.title).trim(), date_iso: act.date_iso || tehran.isoDate, time: act.time || "09:00", notes: act.notes || "" };
+        bucket.exams.push(ex);
+        return `امتحان «${ex.title}» برای درس ${act.course}`;
       }
 
       if (t === "delete_task" && act.task_id) {
@@ -1201,10 +1209,18 @@
 وضعیت زنده دیتابیس کاربر:
 ${JSON.stringify(ctx)}`;
 
-        const recentHistory = state.chatMessages.slice(-6).map(m => ({
-          role: m.role === "assistant" ? "model" : "user",
-          parts: [{ text: m.content }]
-        }));
+        // Build strictly alternating user/model history (Gemini requires first turn = user and no consecutive user turns)
+        const priorMsgs = state.chatMessages.slice(0, -1).slice(-6);
+        const recentHistory = [];
+        for (const m of priorMsgs) {
+          const r = m.role === "assistant" ? "model" : "user";
+          if (recentHistory.length === 0 && r === "model") continue;
+          if (recentHistory.length > 0 && recentHistory[recentHistory.length - 1].role === r) continue;
+          recentHistory.push({ role: r, parts: [{ text: m.content }] });
+        }
+        if (recentHistory.length > 0 && recentHistory[recentHistory.length - 1].role === "user") {
+          recentHistory.pop();
+        }
 
         const payloadBody = {
           systemInstruction: { parts: [{ text: sysInstruction }] },
@@ -1244,7 +1260,9 @@ ${JSON.stringify(ctx)}`;
           return parsed.reply || (executedLabels.length ? `انجام شد: ${executedLabels.join("، ")}` : "انجام شد.");
         } catch (err) {
           aiFullLastError = String(err.message || err);
-          aiLastStatus = `خطای اتصال هوش مصنوعی (جزئیات در تنظیمات)`;
+          aiLastStatus = `خطای اتصال AI — برو به تنظیمات`;
+          applyTheme();
+          return `⚠️ اتصال به مدل هوش مصنوعی برقرار نشد (${aiFullLastError.slice(0, 120)}).\nلطفاً در بخش «تنظیمات» کلید API و روشن بودن فیلترشکن (یا استفاده از AvalAI) را چک کن و دکمه «تست اتصال هوش مصنوعی» را بزن.`;
         }
         applyTheme();
       }
@@ -1396,7 +1414,9 @@ ${JSON.stringify(ctx)}`;
 
       const badge = document.getElementById("ai-mode-badge");
       if (badge) {
-        badge.textContent = aiLastStatus || (state.integrations.geminiApiKey ? `آماده اتصال به ${state.integrations.geminiModel}` : "موتور فارسی داخلی آماده");
+        const prov = state.integrations.aiProvider || "gemini";
+        const hasKey = prov === "openai_compat" ? Boolean(state.integrations.openaiApiKey) : Boolean(state.integrations.geminiApiKey);
+        badge.textContent = aiLastStatus || (hasKey ? `آماده اتصال به ${prov === "openai_compat" ? state.integrations.openaiModel : state.integrations.geminiModel}` : "کلید AI وارد نشده (برو به تنظیمات)");
       }
       const dbLbl = document.getElementById("db-sync-label");
       if (dbLbl) dbLbl.textContent = dbSyncStatus;
