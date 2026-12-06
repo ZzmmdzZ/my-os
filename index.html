@@ -1303,8 +1303,9 @@ CREATE POLICY "Allow public read/write personal_os_data"
         name: "vertex",
         url: m => `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(m)}:generateContent`
       };
-      // Standard Google AI Studio keys start with "AIza" -> call generativelanguage.googleapis.com directly
-      const bases = cleanKey.startsWith("AIza") ? [aiStudioBase] : [vertexBase, aiStudioBase];
+      // Both AIza... and newer AQ... Google AI Studio keys work on generativelanguage.googleapis.com first!
+      // Only fall back to aiplatform.googleapis.com (Vertex/Agent Platform) for non-AIza keys if AI Studio rejects them.
+      const bases = cleanKey.startsWith("AIza") ? [aiStudioBase] : [aiStudioBase, vertexBase];
 
       // Try cached working route first (only if key and preferred model match)
       if (workingGeminiRoute && workingGeminiRoute.apiKey === cleanKey && workingGeminiRoute.preferredModel === preferredModel) {
@@ -1320,8 +1321,8 @@ CREATE POLICY "Allow public read/write personal_os_data"
       }
 
       let lastErr = "";
-      for (const model of candidateModels) {
-        for (const base of bases) {
+      for (const base of bases) {
+        for (const model of candidateModels) {
           const url = base.url(model);
           try {
             const res = await fetchWithTimeout(url, {
@@ -1334,20 +1335,23 @@ CREATE POLICY "Allow public read/write personal_os_data"
               return { data: await res.json(), model };
             }
             const errTxt = await res.text().catch(() => "");
-            lastErr = `HTTP ${res.status} (${model}): ${errTxt.slice(0, 180)}`;
-            // Stop immediately on invalid API key or geo-restriction (no point trying other models)
-            if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|User location is not supported/i.test(errTxt)) {
-              if (/User location is not supported/i.test(errTxt)) {
-                throw new Error("تحریم منطقه‌ای گوگل (User location is not supported): فیلترشکن را روشن کنید یا از AvalAI استفاده کنید.");
-              }
-              throw new Error(lastErr);
+            lastErr = `HTTP ${res.status} (${base.name}/${model}): ${errTxt.slice(0, 180)}`;
+            if (/User location is not supported/i.test(errTxt)) {
+              throw new Error("تحریم منطقه‌ای گوگل (User location is not supported): فیلترشکن را روشن کنید یا از AvalAI استفاده کنید.");
+            }
+            if (/API_KEY_INVALID/i.test(errTxt)) {
+              throw new Error(`کلید API نامعتبر است: ${errTxt.slice(0, 140)}`);
+            }
+            // If this host returns 401/403 (e.g. API disabled on this endpoint), break inner model loop and try the next host
+            if (res.status === 401 || res.status === 403) {
+              break;
             }
           } catch (e) {
             if (e.name === "AbortError") {
               lastErr = "اتصال به Gemini بیش از حد طول کشید (Timeout). فیلترشکن یا اینترنت را بررسی کنید.";
               throw new Error(lastErr);
             }
-            if (/تحریم منطقه‌ای|HTTP 401|HTTP 403/.test(e.message || "")) throw e;
+            if (/تحریم منطقه‌ای|کلید API نامعتبر/.test(e.message || "")) throw e;
             lastErr = e.message || "خطای شبکه در اتصال به Gemini";
           }
         }
