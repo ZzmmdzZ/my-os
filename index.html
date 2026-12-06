@@ -446,14 +446,34 @@
         integrations: {
           supabaseUrl: "https://gzlzalvhdgwykngjwxpg.supabase.co",
           supabaseAnonKey: "sb_publishable_rdxcQHo0Jhqomp8ibdhTlg_cLMQnCna",
+          syncRowId: "",
           aiProvider: "gemini",
           geminiApiKey: "",
-          geminiModel: "gemini-3-flash-preview",
+          geminiModel: "gemini-2.5-flash",
           openaiBaseUrl: "https://api.avalai.ir/v1",
           openaiApiKey: "",
           openaiModel: "gpt-4o-mini"
         }
       };
+    }
+
+    function escHtml(v) {
+      return String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     function loadState() {
@@ -467,11 +487,12 @@
             ...def,
             ...parsed,
             integrations: {
-              supabaseUrl: pInt.supabaseUrl || def.integrations.supabaseUrl,
-              supabaseAnonKey: pInt.supabaseAnonKey || def.integrations.supabaseAnonKey,
+              supabaseUrl: pInt.supabaseUrl !== undefined ? pInt.supabaseUrl : def.integrations.supabaseUrl,
+              supabaseAnonKey: pInt.supabaseAnonKey !== undefined ? pInt.supabaseAnonKey : def.integrations.supabaseAnonKey,
+              syncRowId: pInt.syncRowId || "",
               aiProvider: pInt.aiProvider || def.integrations.aiProvider,
-              geminiApiKey: pInt.geminiApiKey || def.integrations.geminiApiKey,
-              geminiModel: (!pInt.geminiModel || pInt.geminiModel.startsWith("gemini-2.5")) ? def.integrations.geminiModel : pInt.geminiModel,
+              geminiApiKey: pInt.geminiApiKey || "",
+              geminiModel: pInt.geminiModel || def.integrations.geminiModel,
               openaiBaseUrl: pInt.openaiBaseUrl || def.integrations.openaiBaseUrl,
               openaiApiKey: pInt.openaiApiKey || "",
               openaiModel: pInt.openaiModel || def.integrations.openaiModel
@@ -486,19 +507,71 @@
     let weatherData = null;
     let weatherError = null;
     let dbSyncStatus = "در حال اتصال...";
+    let dbFullLastError = "";
     let dbSyncTimer = null;
+    let initialPullDone = false;
+    let isAiThinking = false;
+
+    const SUPABASE_SETUP_SQL = `CREATE TABLE IF NOT EXISTS public.personal_os_data (
+  id text PRIMARY KEY,
+  data jsonb NOT NULL DEFAULT '{}'::jsonb,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.personal_os_data ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Allow public read/write personal_os_data" ON public.personal_os_data;
+CREATE POLICY "Allow public read/write personal_os_data"
+  ON public.personal_os_data
+  FOR ALL
+  TO anon, authenticated
+  USING (true)
+  WITH CHECK (true);`;
+
+    function getActiveSyncRowId() {
+      const custom = (state.integrations.syncRowId || "").trim();
+      if (custom) return custom;
+      try {
+        const tgUserId = window.Telegram?.WebApp?.initDataUnsafe?.user?.id;
+        if (tgUserId) return `tg_${tgUserId}`;
+      } catch {}
+      return "main";
+    }
 
     function getSupabaseEndpoint() {
-      const base = (state.integrations.supabaseUrl || "").trim().replace(/\/+$/, "").replace(/\/rest\/v1$/, "");
+      let base = (state.integrations.supabaseUrl || "").trim();
       if (!base) return "";
+      if (!/^https?:\/\//i.test(base)) base = "https://" + base;
+      base = base
+        .replace(/\/+$/, "")
+        .replace(/\/rest\/v1\/personal_os_data$/i, "")
+        .replace(/\/rest\/v1$/i, "");
       return `${base}/rest/v1/personal_os_data`;
     }
 
     function getSupabaseHeaders(extra = {}) {
       const key = (state.integrations.supabaseAnonKey || "").trim();
       const headers = { "apikey": key, ...extra };
+      // Send Authorization only for legacy JWT anon keys (eyJ...). New sb_publishable_ keys must only use apikey.
       if (key.startsWith("eyJ")) headers["Authorization"] = `Bearer ${key}`;
       return headers;
+    }
+
+    function diagnoseSupabaseError(status, errTxt, errObj) {
+      const raw = String(errTxt || errObj?.message || "");
+      if (errObj?.name === "AbortError") {
+        return "اتصال به Supabase بیش از حد طول کشید (Timeout). اتصال اینترنت یا VPN را بررسی کنید.";
+      }
+      if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+        return "خطای شبکه در اتصال به Supabase (آدرس پروژه یا اتصال اینترنت/فیلترشکن را بررسی کنید).";
+      }
+      if (status === 404 || /PGRST205|42P01|does not exist|Could not find the table/i.test(raw)) {
+        return `جدول personal_os_data در Supabase وجود ندارد (HTTP ${status || 404}). کد SQL زیر را در SQL Editor اجرا کنید.`;
+      }
+      if (status === 401 || status === 403 || /42501|row-level security|Invalid API key|JWSError/i.test(raw)) {
+        return `عدم دسترسی یا خطای کلید/RLS در Supabase (HTTP ${status || 401}): ${raw.slice(0, 140)}`;
+      }
+      return `خطای Supabase (HTTP ${status || "?"}): ${raw.slice(0, 180)}`;
     }
 
     function updateDbBadge(label) {
@@ -510,61 +583,135 @@
     async function pullFromSupabase(silent = true) {
       const endpoint = getSupabaseEndpoint();
       const key = (state.integrations.supabaseAnonKey || "").trim();
-      if (!endpoint || !key) { updateDbBadge("آفلاین (محلی)"); return; }
+      if (!endpoint || !key) {
+        initialPullDone = true;
+        dbFullLastError = "";
+        updateDbBadge("آفلاین (محلی)");
+        if (!silent) toast("آدرس یا کلید Supabase وارد نشده است.", "error");
+        return false;
+      }
+      if (key.startsWith("sb_secret_")) {
+        dbFullLastError = "کلید secret نباید در مرورگر استفاده شود؛ از کلید Anon یا Publishable استفاده کنید.";
+        updateDbBadge("کلید نامعتبر");
+        if (!silent) toast(dbFullLastError, "error");
+        return false;
+      }
+      const rowId = getActiveSyncRowId();
       updateDbBadge("در حال همگام‌سازی...");
       try {
-        const res = await fetch(`${endpoint}?id=eq.main&select=data,updated_at`, {
-          headers: getSupabaseHeaders({ "Accept": "application/json" })
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const res = await fetchWithTimeout(
+          `${endpoint}?id=eq.${encodeURIComponent(rowId)}&select=data,updated_at`,
+          { headers: getSupabaseHeaders({ "Accept": "application/json" }) },
+          15000
+        );
+        if (!res.ok) {
+          const errTxt = await res.text().catch(() => "");
+          throw { status: res.status, text: errTxt };
+        }
         const rows = await res.json();
+        dbFullLastError = "";
+        initialPullDone = true;
         if (Array.isArray(rows) && rows.length > 0 && rows[0].data && typeof rows[0].data === "object") {
           const remote = rows[0].data;
           const keepInt = state.integrations;
-          state = { ...state, ...remote, integrations: keepInt };
+          const def = defaultState();
+          state = {
+            ...def,
+            ...state,
+            ...remote,
+            courseData: remote.courseData || state.courseData || def.courseData,
+            holidayCats: Array.isArray(remote.holidayCats) ? remote.holidayCats : state.holidayCats,
+            integrations: keepInt
+          };
           try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
           updateDbBadge("متصل به Supabase ✓");
-          if (!silent) toast("اطلاعات از Supabase دریافت شد.", "success");
+          if (!silent) toast(`اطلاعات ردیف «${rowId}» از Supabase دریافت شد.`, "success");
           render();
+          return true;
         } else {
           // Initialize remote row with current state
-          await pushToSupabase(true);
+          return await pushToSupabase(silent);
         }
       } catch (e) {
+        initialPullDone = true;
+        dbFullLastError = diagnoseSupabaseError(e?.status, e?.text, e);
         updateDbBadge("خطا در اتصال DB");
-        if (!silent) toast("خطا در اتصال به Supabase. مطمئن شوید کد SQL جدول personal_os_data را اجرا کرده‌اید.", "error");
+        if (!silent) toast(dbFullLastError, "error");
+        if (state.activePage === "settings") render();
+        return false;
       }
     }
 
     async function pushToSupabase(silent = true) {
       const endpoint = getSupabaseEndpoint();
       const key = (state.integrations.supabaseAnonKey || "").trim();
-      if (!endpoint || !key) return;
+      if (!endpoint || !key) {
+        if (!silent) toast("آدرس یا کلید Supabase وارد نشده است.", "error");
+        return false;
+      }
+      if (key.startsWith("sb_secret_")) {
+        dbFullLastError = "کلید secret نباید در مرورگر استفاده شود؛ از کلید Anon یا Publishable استفاده کنید.";
+        updateDbBadge("کلید نامعتبر");
+        if (!silent) toast(dbFullLastError, "error");
+        return false;
+      }
+      const rowId = getActiveSyncRowId();
       updateDbBadge("در حال ذخیره...");
+      const payload = { ...state };
+      delete payload.integrations; // Never store API keys inside DB JSON
+
+      const sendBody = async (includeUpdatedAt) => {
+        const bodyObj = includeUpdatedAt
+          ? { id: rowId, data: payload, updated_at: new Date().toISOString() }
+          : { id: rowId, data: payload };
+        return await fetchWithTimeout(
+          `${endpoint}?on_conflict=id`,
+          {
+            method: "POST",
+            headers: getSupabaseHeaders({
+              "Content-Type": "application/json",
+              "Prefer": "resolution=merge-duplicates,return=minimal"
+            }),
+            body: JSON.stringify(bodyObj)
+          },
+          15000
+        );
+      };
+
       try {
-        const payload = { ...state };
-        delete payload.integrations; // Never store API keys inside DB JSON
-        const res = await fetch(`${endpoint}?on_conflict=id`, {
-          method: "POST",
-          headers: getSupabaseHeaders({
-            "Content-Type": "application/json",
-            "Prefer": "resolution=merge-duplicates,return=minimal"
-          }),
-          body: JSON.stringify({ id: "main", data: payload, updated_at: new Date().toISOString() })
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        let res = await sendBody(true);
+        if (!res.ok) {
+          const errTxt = await res.text().catch(() => "");
+          // Retry without updated_at if user's table only has (id, data)
+          if (res.status === 400 && /updated_at|PGRST204/i.test(errTxt)) {
+            res = await sendBody(false);
+            if (!res.ok) {
+              const errTxt2 = await res.text().catch(() => "");
+              throw { status: res.status, text: errTxt2 };
+            }
+          } else {
+            throw { status: res.status, text: errTxt };
+          }
+        }
+        dbFullLastError = "";
         updateDbBadge("متصل به Supabase ✓");
-        if (!silent) toast("اطلاعات در Supabase ذخیره شد.", "success");
+        if (!silent) toast(`اطلاعات در Supabase (ردیف «${rowId}») ذخیره شد.`, "success");
+        if (state.activePage === "settings") render();
+        return true;
       } catch (e) {
+        dbFullLastError = diagnoseSupabaseError(e?.status, e?.text, e);
         updateDbBadge("خطا در ذخیره DB");
-        if (!silent) toast("ذخیره در Supabase ناموفق بود (دسترسی جدول را بررسی کنید).", "error");
+        if (!silent) toast(dbFullLastError, "error");
+        if (state.activePage === "settings") render();
+        return false;
       }
     }
 
-    function saveState() {
+    function saveState(skipCloudSync = false) {
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+      if (skipCloudSync || !initialPullDone) return;
       clearTimeout(dbSyncTimer);
-      dbSyncTimer = setTimeout(() => { pushToSupabase(true); }, 600);
+      dbSyncTimer = setTimeout(() => { pushToSupabase(true); }, 700);
     }
 
     // Persistent File Storage (IndexedDB with in-memory fallback) for PDFs & Note Photos
@@ -1067,26 +1214,68 @@
 
     let aiFullLastError = "";
 
+    function normalizeOpenAiEndpoint(baseUrl) {
+      let clean = (baseUrl || "https://api.avalai.ir/v1").trim();
+      if (!/^https?:\/\//i.test(clean)) clean = "https://" + clean;
+      clean = clean.replace(/\/+$/, "");
+      if (/\/chat\/completions$/i.test(clean)) return clean;
+      if (/\/v1$/i.test(clean)) return `${clean}/chat/completions`;
+      return `${clean}/v1/chat/completions`;
+    }
+
+    function parseAiJsonReply(rawReply) {
+      const txt = String(rawReply || "").trim();
+      if (!txt) return { reply: "", actions: [] };
+      const unfenced = txt.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+      try {
+        return JSON.parse(unfenced);
+      } catch {}
+      const start = unfenced.indexOf("{");
+      const end = unfenced.lastIndexOf("}");
+      if (start !== -1 && end > start) {
+        try {
+          return JSON.parse(unfenced.slice(start, end + 1));
+        } catch {}
+      }
+      // Graceful fallback when model returns plain Persian text instead of JSON
+      return { reply: unfenced, actions: [] };
+    }
+
     async function callOpenAICompatible(baseUrl, apiKey, model, sysInstruction, recentHistory, rawText) {
-      const cleanBase = baseUrl.trim().replace(/\/+$/, "");
+      const endpoint = normalizeOpenAiEndpoint(baseUrl);
       const messages = [
         { role: "system", content: sysInstruction },
         ...recentHistory.map(m => ({ role: m.role === "model" ? "assistant" : "user", content: m.parts[0].text })),
         { role: "user", content: rawText }
       ];
-      const res = await fetch(`${cleanBase}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${apiKey.trim()}`
-        },
-        body: JSON.stringify({
-          model: model.trim(),
+
+      const doRequest = async (useJsonMode) => {
+        const body = {
+          model: (model || "gpt-4o-mini").trim(),
           messages,
-          temperature: 0.15,
-          response_format: { type: "json_object" }
-        })
-      });
+          temperature: 0.15
+        };
+        if (useJsonMode) body.response_format = { type: "json_object" };
+        return await fetchWithTimeout(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${apiKey.trim()}`
+          },
+          body: JSON.stringify(body)
+        }, 25000);
+      };
+
+      let res = await doRequest(true);
+      if (!res.ok && res.status === 400) {
+        // Many OpenAI-compatible gateways/models reject response_format: json_object — retry cleanly without it
+        const firstErr = await res.text().catch(() => "");
+        if (/response_format|json_object|unsupported|invalid/i.test(firstErr)) {
+          res = await doRequest(false);
+        } else {
+          throw new Error(`HTTP 400: ${firstErr.slice(0, 220)}`);
+        }
+      }
       if (!res.ok) {
         const errTxt = await res.text().catch(() => "");
         throw new Error(`HTTP ${res.status}: ${errTxt.slice(0, 220)}`);
@@ -1096,29 +1285,35 @@
     }
 
     async function callGeminiModel(apiKey, preferredModel, payloadBody) {
+      const cleanKey = apiKey.trim();
       const candidateModels = Array.from(new Set([
         preferredModel,
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
         "gemini-3-flash-preview",
-        "gemini-3.5-flash",
-        "gemini-3.1-pro-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-flash-latest",
-        "gemini-pro-latest"
+        "gemini-flash-latest"
       ].filter(Boolean)));
 
-      const bases = [
-        { name: "vertex", url: m => `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(m)}:generateContent` },
-        { name: "aistudio", url: m => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent` }
-      ];
+      const aiStudioBase = {
+        name: "aistudio",
+        url: m => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`
+      };
+      const vertexBase = {
+        name: "vertex",
+        url: m => `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(m)}:generateContent`
+      };
+      // Standard Google AI Studio keys start with "AIza" -> call generativelanguage.googleapis.com directly
+      const bases = cleanKey.startsWith("AIza") ? [aiStudioBase] : [vertexBase, aiStudioBase];
 
-      // Try cached working route first
-      if (workingGeminiRoute && workingGeminiRoute.apiKey === apiKey) {
+      // Try cached working route first (only if key and preferred model match)
+      if (workingGeminiRoute && workingGeminiRoute.apiKey === cleanKey && workingGeminiRoute.preferredModel === preferredModel) {
         try {
-          const res = await fetch(workingGeminiRoute.url, {
+          const res = await fetchWithTimeout(workingGeminiRoute.url, {
             method: "POST",
-            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+            headers: { "Content-Type": "application/json", "x-goog-api-key": cleanKey },
             body: JSON.stringify(payloadBody)
-          });
+          }, 25000);
           if (res.ok) return { data: await res.json(), model: workingGeminiRoute.model };
         } catch {}
         workingGeminiRoute = null;
@@ -1129,37 +1324,99 @@
         for (const base of bases) {
           const url = base.url(model);
           try {
-            const res = await fetch(url, {
+            const res = await fetchWithTimeout(url, {
               method: "POST",
-              headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+              headers: { "Content-Type": "application/json", "x-goog-api-key": cleanKey },
               body: JSON.stringify(payloadBody)
-            });
+            }, 25000);
             if (res.ok) {
-              workingGeminiRoute = { apiKey, url, model };
+              workingGeminiRoute = { apiKey: cleanKey, preferredModel, url, model };
               return { data: await res.json(), model };
             }
             const errTxt = await res.text().catch(() => "");
-            lastErr = `HTTP ${res.status} (${model}): ${errTxt.slice(0, 80)}`;
+            lastErr = `HTTP ${res.status} (${model}): ${errTxt.slice(0, 180)}`;
+            // Stop immediately on invalid API key or geo-restriction (no point trying other models)
+            if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|User location is not supported/i.test(errTxt)) {
+              if (/User location is not supported/i.test(errTxt)) {
+                throw new Error("تحریم منطقه‌ای گوگل (User location is not supported): فیلترشکن را روشن کنید یا از AvalAI استفاده کنید.");
+              }
+              throw new Error(lastErr);
+            }
           } catch (e) {
-            lastErr = e.message || "Network error";
+            if (e.name === "AbortError") {
+              lastErr = "اتصال به Gemini بیش از حد طول کشید (Timeout). فیلترشکن یا اینترنت را بررسی کنید.";
+              throw new Error(lastErr);
+            }
+            if (/تحریم منطقه‌ای|HTTP 401|HTTP 403/.test(e.message || "")) throw e;
+            lastErr = e.message || "خطای شبکه در اتصال به Gemini";
           }
         }
       }
-      throw new Error(lastErr);
+      throw new Error(lastErr || "مدل مناسبی در Gemini پاسخ نداد.");
+    }
+
+    function resolveActiveAiConfig() {
+      const provider = state.integrations.aiProvider || "gemini";
+      const gemKey = (state.integrations.geminiApiKey || "").trim();
+      const oaiKey = (state.integrations.openaiApiKey || "").trim();
+      if (provider === "openai_compat" && oaiKey.length > 5) return { mode: "openai_compat", key: oaiKey };
+      if (provider === "gemini" && gemKey.length > 8) return { mode: "gemini", key: gemKey };
+      // Smart fallback: if user entered a key in the other provider box, use it
+      if (oaiKey.length > 5) return { mode: "openai_compat", key: oaiKey };
+      if (gemKey.length > 8) return { mode: "gemini", key: gemKey };
+      return { mode: "none", key: "" };
+    }
+
+    async function testAiConnection() {
+      const active = resolveActiveAiConfig();
+      if (active.mode === "none") {
+        aiFullLastError = "هیچ کلید API وارد نشده است. ابتدا کلید Gemini یا AvalAI/OpenRouter را وارد کنید.";
+        aiLastStatus = "کلید API وارد نشده";
+        applyTheme();
+        return { ok: false, message: aiFullLastError };
+      }
+      try {
+        let usedModel = "";
+        const pingSys = 'فقط یک JSON معتبر به شکل {"reply":"متصل شد"} برگردان.';
+        if (active.mode === "openai_compat") {
+          usedModel = (state.integrations.openaiModel || "gpt-4o-mini").trim();
+          await callOpenAICompatible(
+            state.integrations.openaiBaseUrl || "https://api.avalai.ir/v1",
+            active.key,
+            usedModel,
+            pingSys,
+            [],
+            "تست اتصال"
+          );
+        } else {
+          const preferred = (state.integrations.geminiModel || "gemini-2.5-flash").trim();
+          const out = await callGeminiModel(active.key, preferred, {
+            systemInstruction: { parts: [{ text: pingSys }] },
+            contents: [{ role: "user", parts: [{ text: "تست اتصال" }] }],
+            generationConfig: { responseMimeType: "application/json", temperature: 0 }
+          });
+          usedModel = out.model;
+        }
+        aiFullLastError = "";
+        aiLastStatus = `متصل به ${usedModel} ✓`;
+        applyTheme();
+        return { ok: true, message: `اتصال موفق به ${usedModel} ✓` };
+      } catch (err) {
+        aiFullLastError = String(err.message || err);
+        aiLastStatus = "خطای اتصال AI — برو به تنظیمات";
+        applyTheme();
+        return { ok: false, message: aiFullLastError };
+      }
     }
 
     async function processAiCommand(rawText) {
       const text = toEn(rawText).trim();
       const tehran = getTehranNow();
-
-      const provider = state.integrations.aiProvider || "gemini";
-      const hasOpenAI = provider === "openai_compat" && state.integrations.openaiApiKey && state.integrations.openaiApiKey.trim().length > 6;
-      const hasGemini = provider === "gemini" && state.integrations.geminiApiKey && state.integrations.geminiApiKey.trim().length > 10;
+      const activeAi = resolveActiveAiConfig();
 
       // 1) Try Real LLM (OpenAI-Compatible like AvalAI/OpenRouter OR Google Gemini)
-      if (hasOpenAI || hasGemini) {
-        const apiKey = state.integrations.geminiApiKey.trim();
-        const primaryModel = state.integrations.geminiModel || "gemini-3-flash-preview";
+      if (activeAi.mode !== "none") {
+        const primaryModel = (state.integrations.geminiModel || "gemini-2.5-flash").trim();
 
         const ctx = {
           today_iso: tehran.isoDate,
@@ -1174,7 +1431,7 @@
           memories: state.memories
         };
 
-        const sysInstruction = `تو «مغز هوشمند و دستیار اجرایی Personal OS» هستی و تسلط کامل روی تمام بخش‌های سایت (برنامه هفتگی ثابت، استثناهای موقت، رویدادهای تک‌جلسه‌ای، وظایف، پروژه‌ها، تاریخ‌های مهم و حافظه) داری.
+        const sysInstruction = `تو «مغز هوشمند و دستیار اجرایی Personal OS» هستی و تسلط کامل روی تمام بخش‌های سایت (برنامه هفتگی ثابت، استثناهای موقت، رویدادهای تک‌جلسه‌ای، وظایف، پروژه‌ها، تاریخ‌های مهم، امتحانات دروس و حافظه) داری.
 
 قوانین طلایی:
 1. عنوان‌ها را بسیار تمیز و کوتاه استخراج کن! هرگز فعل‌های دستوری مثل «بنویس»، «ثبت کن»، «اضافه کن»، «بذار»، «آقا» یا تاریخ را داخل title نیاور. مثال: «تاریخ ۱۵ مرداد رو بنویس تولد خودم» => title باید دقیقاً «تولد خودم»، month: 5، day: 15 باشد.
@@ -1183,6 +1440,7 @@
    - هر چیزی که یک تاریخ خاص و ساعت دارد => create_event.
    - لغو یا جابه‌جایی فقط همین هفته => cancel_occurrence یا move_occurrence (هرگز قالب هفتگی را حذف نکن).
    - تولد، سالگرد، مناسبت تاریخی => create_important_date.
+   - امتحان یا کوییز درس => create_exam.
    - کار بدون زمان ثابت یا چک‌لیست => create_task.
 3. همیشه خروجی را دقیقاً به فرمت JSON معتبر زیر برگردان (می‌توانی همزمان چند action در آرایه actions برگردانی):
 {
@@ -1199,6 +1457,7 @@
     // {"type":"create_task","title":"...","priority":"low|medium|high|urgent","due_date":"YYYY-MM-DD یا null","project_id":"id یا null"}
     // {"type":"complete_task","task_id":"..."}
     // {"type":"delete_task","task_id":"..."}
+    // {"type":"create_exam","course":"نام درس","title":"عنوان امتحان","date_iso":"YYYY-MM-DD","time":"HH:MM","notes":""}
     // {"type":"create_project","name":"..."}
     // {"type":"create_important_date","title":"...","calendar_type":"jalali","month":1..12,"day":1..31,"reminder_days_before":[3,0]}
     // {"type":"delete_important_date","important_date_id":"..."}
@@ -1210,7 +1469,11 @@
 ${JSON.stringify(ctx)}`;
 
         // Build strictly alternating user/model history (Gemini requires first turn = user and no consecutive user turns)
-        const priorMsgs = state.chatMessages.slice(0, -1).slice(-6);
+        const lastMsg = state.chatMessages[state.chatMessages.length - 1];
+        const priorMsgs = (lastMsg && lastMsg.role === "user" && lastMsg.content === rawText
+          ? state.chatMessages.slice(0, -1)
+          : state.chatMessages
+        ).slice(-6);
         const recentHistory = [];
         for (const m of priorMsgs) {
           const r = m.role === "assistant" ? "model" : "user";
@@ -1231,22 +1494,22 @@ ${JSON.stringify(ctx)}`;
         try {
           let rawReply = "";
           let usedModel = "";
-          if (hasOpenAI) {
-            usedModel = state.integrations.openaiModel || "gpt-4o-mini";
+          if (activeAi.mode === "openai_compat") {
+            usedModel = (state.integrations.openaiModel || "gpt-4o-mini").trim();
             rawReply = await callOpenAICompatible(
               state.integrations.openaiBaseUrl || "https://api.avalai.ir/v1",
-              state.integrations.openaiApiKey,
+              activeAi.key,
               usedModel,
               sysInstruction,
               recentHistory,
               rawText
             );
           } else {
-            const out = await callGeminiModel(apiKey, primaryModel, payloadBody);
+            const out = await callGeminiModel(activeAi.key, primaryModel, payloadBody);
             usedModel = out.model;
             rawReply = out.data.candidates?.[0]?.content?.parts?.[0]?.text || "";
           }
-          const parsed = JSON.parse(rawReply.replace(/^```json\s*|```$/g, "").trim());
+          const parsed = parseAiJsonReply(rawReply);
           const actions = Array.isArray(parsed.actions) ? parsed.actions : (parsed.action ? [parsed.action] : []);
           const executedLabels = [];
           for (const act of actions) {
@@ -1262,9 +1525,8 @@ ${JSON.stringify(ctx)}`;
           aiFullLastError = String(err.message || err);
           aiLastStatus = `خطای اتصال AI — برو به تنظیمات`;
           applyTheme();
-          return `⚠️ اتصال به مدل هوش مصنوعی برقرار نشد (${aiFullLastError.slice(0, 120)}).\nلطفاً در بخش «تنظیمات» کلید API و روشن بودن فیلترشکن (یا استفاده از AvalAI) را چک کن و دکمه «تست اتصال هوش مصنوعی» را بزن.`;
+          return `⚠️ اتصال به مدل هوش مصنوعی برقرار نشد (${aiFullLastError.slice(0, 140)}).\nلطفاً در بخش «تنظیمات» کلید API و روشن بودن فیلترشکن (یا استفاده از AvalAI) را چک کن و دکمه «تست اتصال هوش مصنوعی» را بزن.`;
         }
-        applyTheme();
       }
 
       // 2) Upgraded Smart Persian Fallback Engine (clean title extraction + full routing)
@@ -2180,65 +2442,96 @@ ${JSON.stringify(ctx)}`;
             </div>
           </div>
 
-          <div class="os-card p-4 space-y-3">
-            <h2 class="text-sm font-semibold">اتصال به Supabase و Gemini API (اختیاری)</h2>
-            <p class="text-xs text-muted">فعلاً تمام اطلاعات شما به‌صورت خودکار در حافظه مرورگر ذخیره می‌شود. هر زمان خواستید به دیتابیس Supabase یا کلید Gemini متصل شوید، مقادیر را اینجا ذخیره کنید:</p>
-            <form id="integrations-form" class="space-y-3">
-              <div>
-                <label class="text-xs text-muted block mb-1">Supabase Project URL</label>
-                <input id="int-sb-url" type="url" dir="ltr" class="os-input" value="${state.integrations.supabaseUrl}" placeholder="https://xxxx.supabase.co" />
-              </div>
-              <div>
-                <label class="text-xs text-muted block mb-1">Supabase Anon Key</label>
-                <input id="int-sb-key" type="password" dir="ltr" class="os-input" value="${state.integrations.supabaseAnonKey}" placeholder="eyJhbGci..." />
-              </div>
-              <div class="pt-2 border-t border-os space-y-3">
+          <div class="os-card p-4 space-y-4">
+            <div class="flex items-center justify-between flex-wrap gap-2">
+              <h2 class="text-sm font-semibold">اتصال به دیتابیس Supabase و هوش مصنوعی</h2>
+              <span class="text-[11px] px-2.5 py-1 rounded-md os-sub text-muted">شناسه ردیف فعال: <strong class="text-primary" dir="ltr">${escHtml(getActiveSyncRowId())}</strong></span>
+            </div>
+            <p class="text-xs text-muted">اطلاعات شما به‌صورت خودکار در حافظه مرورگر ذخیره می‌شود و با اتصال به Supabase بین دستگاه‌ها و ربات تلگرام همگام‌سازی می‌گردد.</p>
+
+            <form id="integrations-form" class="space-y-4">
+              <div class="os-sub p-3.5 space-y-3">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-semibold">۱. تنظیمات دیتابیس Supabase</span>
+                  <span class="text-[11px] text-primary">${escHtml(dbSyncStatus)}</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label class="text-xs text-muted block mb-1">Supabase Project URL</label>
+                    <input id="int-sb-url" type="url" dir="ltr" class="os-input" value="${escHtml(state.integrations.supabaseUrl)}" placeholder="https://xxxx.supabase.co" />
+                  </div>
+                  <div>
+                    <label class="text-xs text-muted block mb-1">شناسه ردیف همگام‌سازی (اختیاری)</label>
+                    <input id="int-sb-rowid" type="text" dir="ltr" class="os-input" value="${escHtml(state.integrations.syncRowId || "")}" placeholder="خالی = خودکار (تلگرام یا main)" />
+                  </div>
+                </div>
                 <div>
-                  <label class="text-xs text-muted block mb-1">سرویس‌دهنده هوش مصنوعی</label>
+                  <label class="text-xs text-muted block mb-1">Supabase Anon / Publishable Key</label>
+                  <input id="int-sb-key" type="password" dir="ltr" class="os-input" value="${escHtml(state.integrations.supabaseAnonKey)}" placeholder="eyJhbGci... یا sb_publishable_..." />
+                </div>
+                ${dbFullLastError ? `<div class="p-2.5 rounded-lg text-[11px] break-words leading-relaxed" style="background:rgba(225,29,72,0.12);color:var(--danger);border:1px solid rgba(225,29,72,0.3);">${escHtml(dbFullLastError)}</div>` : ""}
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" id="pull-now-btn" class="os-btn-ghost px-3 py-1.5 rounded-lg text-xs">تست و دریافت از Supabase</button>
+                  <button type="button" id="sync-now-btn" class="os-btn-ghost px-3 py-1.5 rounded-lg text-xs">ذخیره (ارسال) به Supabase</button>
+                  <button type="button" id="copy-sql-btn" class="os-btn-ghost px-3 py-1.5 rounded-lg text-xs">کپی کد SQL ساخت جدول</button>
+                </div>
+                <details class="text-[11px] text-muted">
+                  <summary class="cursor-pointer hover:opacity-90">مشاهده کد SQL جدول personal_os_data (برای اجرای یک‌باره در Supabase SQL Editor)</summary>
+                  <pre dir="ltr" class="mt-2 p-2.5 rounded-lg overflow-x-auto text-[11px] border border-os" style="background:var(--bg);">${escHtml(SUPABASE_SETUP_SQL)}</pre>
+                </details>
+              </div>
+
+              <div class="os-sub p-3.5 space-y-3">
+                <div class="flex items-center justify-between flex-wrap gap-2">
+                  <span class="text-xs font-semibold">۲. تنظیمات هوش مصنوعی</span>
+                  <span class="text-[11px] text-primary">${escHtml(aiLastStatus || (resolveActiveAiConfig().mode !== "none" ? "آماده تست" : "کلید وارد نشده"))}</span>
+                </div>
+                <div>
+                  <label class="text-xs text-muted block mb-1">سرویس‌دهنده فعال هوش مصنوعی</label>
                   <select id="int-ai-provider" class="os-input">
                     <option value="gemini" ${state.integrations.aiProvider === "gemini" ? "selected" : ""}>Google Gemini مستقیم (AI Studio / Vertex)</option>
                     <option value="openai_compat" ${state.integrations.aiProvider === "openai_compat" ? "selected" : ""}>سرویس سازگار با OpenAI (AvalAI بدون فیلترشکن / OpenRouter / لیارا AI)</option>
                   </select>
                 </div>
 
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div id="gemini-fields-box" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 ${state.integrations.aiProvider === "openai_compat" ? "opacity-55" : ""}">
                   <div>
                     <label class="text-xs text-muted block mb-1">Google Gemini API Key</label>
-                    <input id="int-gem-key" type="password" dir="ltr" class="os-input" value="${state.integrations.geminiApiKey}" placeholder="AIza... یا AQ..." />
+                    <input id="int-gem-key" type="password" dir="ltr" class="os-input" value="${escHtml(state.integrations.geminiApiKey)}" placeholder="AIza... یا AQ..." />
                   </div>
                   <div>
                     <label class="text-xs text-muted block mb-1">مدل Gemini</label>
                     <select id="int-gem-model" class="os-input" dir="ltr">
-                      <option value="gemini-3-flash-preview" ${state.integrations.geminiModel === "gemini-3-flash-preview" ? "selected" : ""}>gemini-3-flash-preview (پیشنهادی)</option>
-                      <option value="gemini-3.1-pro-preview" ${state.integrations.geminiModel === "gemini-3.1-pro-preview" ? "selected" : ""}>gemini-3.1-pro-preview (قدرتمندترین Pro)</option>
-                      <option value="gemini-3.5-flash" ${state.integrations.geminiModel === "gemini-3.5-flash" ? "selected" : ""}>gemini-3.5-flash</option>
+                      <option value="gemini-2.5-flash" ${state.integrations.geminiModel === "gemini-2.5-flash" ? "selected" : ""}>gemini-2.5-flash (پیشنهادی و پایدار)</option>
+                      <option value="gemini-2.5-pro" ${state.integrations.geminiModel === "gemini-2.5-pro" ? "selected" : ""}>gemini-2.5-pro (قدرتمندترین)</option>
+                      <option value="gemini-2.0-flash" ${state.integrations.geminiModel === "gemini-2.0-flash" ? "selected" : ""}>gemini-2.0-flash</option>
+                      <option value="gemini-3-flash-preview" ${state.integrations.geminiModel === "gemini-3-flash-preview" ? "selected" : ""}>gemini-3-flash-preview</option>
                       <option value="gemini-flash-latest" ${state.integrations.geminiModel === "gemini-flash-latest" ? "selected" : ""}>gemini-flash-latest</option>
                     </select>
                   </div>
                 </div>
 
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div id="openai-fields-box" class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 ${state.integrations.aiProvider === "gemini" ? "opacity-55" : ""}">
                   <div>
                     <label class="text-xs text-muted block mb-1">Base URL (AvalAI / OpenRouter)</label>
-                    <input id="int-oai-url" type="url" dir="ltr" class="os-input" value="${state.integrations.openaiBaseUrl}" placeholder="https://api.avalai.ir/v1" />
+                    <input id="int-oai-url" type="url" dir="ltr" class="os-input" value="${escHtml(state.integrations.openaiBaseUrl)}" placeholder="https://api.avalai.ir/v1" />
                   </div>
                   <div>
                     <label class="text-xs text-muted block mb-1">کلید API (AvalAI / OpenRouter)</label>
-                    <input id="int-oai-key" type="password" dir="ltr" class="os-input" value="${state.integrations.openaiApiKey}" placeholder="aa-... یا sk-or-..." />
+                    <input id="int-oai-key" type="password" dir="ltr" class="os-input" value="${escHtml(state.integrations.openaiApiKey)}" placeholder="aa-... یا sk-or-..." />
                   </div>
                   <div>
-                    <label class="text-xs text-muted block mb-1">نام مدل (مثلاً gpt-4o / gemini-2.5-pro)</label>
-                    <input id="int-oai-model" type="text" dir="ltr" class="os-input" value="${state.integrations.openaiModel}" placeholder="gpt-4o-mini" />
+                    <label class="text-xs text-muted block mb-1">نام مدل (مثلاً gpt-4o-mini / gemini-2.5-flash)</label>
+                    <input id="int-oai-model" type="text" dir="ltr" class="os-input" value="${escHtml(state.integrations.openaiModel)}" placeholder="gpt-4o-mini" />
                   </div>
                 </div>
-              </div>
 
-              ${aiFullLastError ? `<div class="p-2.5 rounded-lg text-[11px] break-all" dir="ltr" style="background:rgba(225,29,72,0.12);color:var(--danger);border:1px solid rgba(225,29,72,0.3);">Last AI Error: ${aiFullLastError}</div>` : ""}
+                ${aiFullLastError ? `<div class="p-2.5 rounded-lg text-[11px] break-words leading-relaxed" dir="auto" style="background:rgba(225,29,72,0.12);color:var(--danger);border:1px solid rgba(225,29,72,0.3);">خطای اتصال AI: ${escHtml(aiFullLastError)}</div>` : ""}
+              </div>
 
               <div class="flex flex-wrap gap-2">
                 <button type="submit" class="os-btn-primary px-4 py-2 rounded-lg text-xs font-medium">ذخیره تنظیمات اتصال</button>
                 <button type="button" id="test-ai-btn" class="os-btn-ghost px-4 py-2 rounded-lg text-xs">تست اتصال هوش مصنوعی</button>
-                <button type="button" id="sync-now-btn" class="os-btn-ghost px-4 py-2 rounded-lg text-xs">همگام‌سازی با Supabase</button>
                 <button type="button" id="export-json-btn" class="os-btn-ghost px-4 py-2 rounded-lg text-xs">خروجی JSON</button>
               </div>
             </form>
@@ -2251,9 +2544,13 @@ ${JSON.stringify(ctx)}`;
       const box = document.getElementById("ai-messages");
       box.innerHTML = state.chatMessages.map(m => `
         <div class="flex ${m.role === "user" ? "justify-start" : "justify-end"}">
-          <div class="max-w-[88%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${m.role === "user" ? "os-btn-primary" : "os-sub"}">${m.content}</div>
+          <div class="max-w-[88%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${m.role === "user" ? "os-btn-primary" : "os-sub"}">${escHtml(m.content)}</div>
         </div>
-      `).join("");
+      `).join("") + (isAiThinking ? `
+        <div class="flex justify-end">
+          <div class="max-w-[88%] rounded-xl px-3.5 py-2.5 text-xs text-muted os-sub animate-pulse">در حال پردازش پاسخ...</div>
+        </div>
+      ` : "");
       box.scrollTop = box.scrollHeight;
 
       const sug = document.getElementById("ai-suggestions");
@@ -2407,10 +2704,17 @@ ${JSON.stringify(ctx)}`;
 
       const aiPrompt = e.target.closest("[data-ai-prompt]");
       if (aiPrompt) {
+        if (isAiThinking) return;
         const text = aiPrompt.getAttribute("data-ai-prompt");
+        isAiThinking = true;
         state.chatMessages.push({ role: "user", content: text });
-        const reply = await processAiCommand(text);
-        state.chatMessages.push({ role: "assistant", content: reply });
+        renderChat();
+        try {
+          const reply = await processAiCommand(text);
+          state.chatMessages.push({ role: "assistant", content: reply });
+        } finally {
+          isAiThinking = false;
+        }
         saveState();
         render();
         return;
@@ -2514,17 +2818,59 @@ ${JSON.stringify(ctx)}`;
         return;
       }
 
+      const syncFormInputsToState = () => {
+        const sbUrl = document.getElementById("int-sb-url");
+        if (!sbUrl) return;
+        state.integrations.supabaseUrl = sbUrl.value.trim();
+        state.integrations.supabaseAnonKey = (document.getElementById("int-sb-key")?.value || "").trim();
+        state.integrations.syncRowId = (document.getElementById("int-sb-rowid")?.value || "").trim();
+        state.integrations.aiProvider = document.getElementById("int-ai-provider")?.value || "gemini";
+        state.integrations.geminiApiKey = (document.getElementById("int-gem-key")?.value || "").trim();
+        state.integrations.geminiModel = document.getElementById("int-gem-model")?.value || "gemini-2.5-flash";
+        state.integrations.openaiBaseUrl = (document.getElementById("int-oai-url")?.value || "").trim();
+        state.integrations.openaiApiKey = (document.getElementById("int-oai-key")?.value || "").trim();
+        state.integrations.openaiModel = (document.getElementById("int-oai-model")?.value || "").trim();
+        workingGeminiRoute = null;
+        saveState(true);
+      };
+
       if (e.target.closest("#test-ai-btn")) {
+        syncFormInputsToState();
         toast("در حال تست اتصال به هوش مصنوعی...", "info");
-        await processAiCommand("سلام، فقط بگو متصل شدی");
-        if (aiFullLastError) toast("اتصال ناموفق بود؛ متن دقیق خطا پایین فرم نمایش داده شد.", "error");
-        else toast(`اتصال موفق! ${aiLastStatus}`, "success");
+        const res = await testAiConnection();
+        toast(res.ok ? res.message : "اتصال ناموفق بود؛ جزئیات خطا در کادر قرمز نمایش داده شد.", res.ok ? "success" : "error");
         render();
         return;
       }
 
+      if (e.target.closest("#pull-now-btn")) {
+        syncFormInputsToState();
+        await pullFromSupabase(false);
+        return;
+      }
+
       if (e.target.closest("#sync-now-btn")) {
+        syncFormInputsToState();
         await pushToSupabase(false);
+        return;
+      }
+
+      if (e.target.closest("#copy-sql-btn")) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
+          } else {
+            const ta = document.createElement("textarea");
+            ta.value = SUPABASE_SETUP_SQL;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            ta.remove();
+          }
+          toast("کد SQL ساخت جدول personal_os_data کپی شد.", "success");
+        } catch {
+          toast("کپی خودکار انجام نشد؛ کد را از بخش زیر کپی کنید.", "error");
+        }
         return;
       }
 
@@ -2545,6 +2891,10 @@ ${JSON.stringify(ctx)}`;
         if (lbl && files && files.length > 0) {
           lbl.textContent = files.length === 1 ? `انتخاب شد: ${files[0].name}` : `${toFa(files.length)} فایل انتخاب شد`;
         }
+      } else if (e.target.id === "int-ai-provider") {
+        const prov = e.target.value;
+        document.getElementById("gemini-fields-box")?.classList.toggle("opacity-55", prov === "openai_compat");
+        document.getElementById("openai-fields-box")?.classList.toggle("opacity-55", prov === "gemini");
       }
     });
 
@@ -2606,14 +2956,20 @@ ${JSON.stringify(ctx)}`;
         render();
       } else if (e.target.id === "ai-chat-form") {
         e.preventDefault();
+        if (isAiThinking) return;
         const inp = document.getElementById("ai-chat-input");
         const val = inp.value.trim();
         if (!val) return;
         inp.value = "";
+        isAiThinking = true;
         state.chatMessages.push({ role: "user", content: val });
         renderChat();
-        const reply = await processAiCommand(val);
-        state.chatMessages.push({ role: "assistant", content: reply });
+        try {
+          const reply = await processAiCommand(val);
+          state.chatMessages.push({ role: "assistant", content: reply });
+        } finally {
+          isAiThinking = false;
+        }
         saveState();
         render();
       } else if (e.target.id === "add-cal-form") {
@@ -2679,6 +3035,7 @@ ${JSON.stringify(ctx)}`;
         e.preventDefault();
         state.integrations.supabaseUrl = document.getElementById("int-sb-url").value.trim();
         state.integrations.supabaseAnonKey = document.getElementById("int-sb-key").value.trim();
+        state.integrations.syncRowId = (document.getElementById("int-sb-rowid")?.value || "").trim();
         state.integrations.aiProvider = document.getElementById("int-ai-provider").value;
         state.integrations.geminiApiKey = document.getElementById("int-gem-key").value.trim();
         state.integrations.geminiModel = document.getElementById("int-gem-model").value;
@@ -2687,9 +3044,10 @@ ${JSON.stringify(ctx)}`;
         state.integrations.openaiModel = document.getElementById("int-oai-model").value.trim();
         aiLastStatus = "";
         aiFullLastError = "";
+        dbFullLastError = "";
         workingGeminiRoute = null;
-        saveState();
-        toast("تنظیمات اتصال با موفقیت ذخیره شد.", "success");
+        saveState(true);
+        toast("تنظیمات اتصال ذخیره شد. برای بررسی روی دکمه‌های تست بزنید.", "success");
         render();
       }
     });
