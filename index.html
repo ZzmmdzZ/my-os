@@ -531,10 +531,6 @@ CREATE POLICY "Allow public read/write personal_os_data"
     function getActiveSyncRowId() {
       const custom = (state.integrations.syncRowId || "").trim();
       if (custom) return custom;
-      try {
-        const tgUserId = window.Telegram?.WebApp?.initDataUnsafe?.user?.id;
-        if (tgUserId) return `tg_${tgUserId}`;
-      } catch {}
       return "main";
     }
 
@@ -2516,7 +2512,7 @@ ${JSON.stringify(ctx)}`;
                   </div>
                   <div>
                     <label class="text-xs text-muted block mb-1">شناسه ردیف همگام‌سازی (اختیاری)</label>
-                    <input id="int-sb-rowid" type="text" dir="ltr" class="os-input" value="${escHtml(state.integrations.syncRowId || "")}" placeholder="خالی = خودکار (تلگرام یا main)" />
+                    <input id="int-sb-rowid" type="text" dir="ltr" class="os-input" value="${escHtml(state.integrations.syncRowId || "")}" placeholder="خالی = main (مشترک بین سایت و تلگرام)" />
                   </div>
                 </div>
                 <div>
@@ -3115,6 +3111,19 @@ ${JSON.stringify(ctx)}`;
         window.Telegram.WebApp.expand();
       }
     } catch {}
+
+    // Auto-sync when returning to the browser tab or Telegram Mini App
+    let lastAutoPullAt = 0;
+    function triggerAutoPull() {
+      const now = Date.now();
+      if (now - lastAutoPullAt < 4000 || dbSyncTimer) return;
+      lastAutoPullAt = now;
+      pullFromSupabase(true);
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") triggerAutoPull();
+    });
+    window.addEventListener("focus", triggerAutoPull);
 
     // Boot
     render();
