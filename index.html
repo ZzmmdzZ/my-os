@@ -448,8 +448,8 @@
           supabaseAnonKey: "sb_publishable_rdxcQHo0Jhqomp8ibdhTlg_cLMQnCna",
           syncRowId: "",
           aiProvider: "gemini",
-          geminiApiKey: "",
-          geminiModel: "gemini-2.5-flash",
+          geminiApiKey: "AQ.Ab8RN6KSOf-zCGcl8_JrBeM2kJCxdkvNvPnRZN_EZlDswRc9DQ",
+          geminiModel: "gemini-3-flash-preview",
           openaiBaseUrl: "https://api.avalai.ir/v1",
           openaiApiKey: "",
           openaiModel: "gpt-4o-mini"
@@ -491,8 +491,8 @@
               supabaseAnonKey: pInt.supabaseAnonKey !== undefined ? pInt.supabaseAnonKey : def.integrations.supabaseAnonKey,
               syncRowId: pInt.syncRowId || "",
               aiProvider: pInt.aiProvider || def.integrations.aiProvider,
-              geminiApiKey: pInt.geminiApiKey || "",
-              geminiModel: pInt.geminiModel || def.integrations.geminiModel,
+              geminiApiKey: (pInt.geminiApiKey && pInt.geminiApiKey.trim()) ? pInt.geminiApiKey.trim() : def.integrations.geminiApiKey,
+              geminiModel: (!pInt.geminiModel || ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"].includes(pInt.geminiModel)) ? def.integrations.geminiModel : pInt.geminiModel,
               openaiBaseUrl: pInt.openaiBaseUrl || def.integrations.openaiBaseUrl,
               openaiApiKey: pInt.openaiApiKey || "",
               openaiModel: pInt.openaiModel || def.integrations.openaiModel
@@ -1284,77 +1284,127 @@ CREATE POLICY "Allow public read/write personal_os_data"
       return data.choices?.[0]?.message?.content || "";
     }
 
+    function extractGeminiText(data) {
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const nonThought = parts
+        .filter(p => !p.thought && typeof p.text === "string")
+        .map(p => p.text)
+        .join("\n")
+        .trim();
+      if (nonThought) return nonThought;
+      return parts
+        .filter(p => typeof p.text === "string")
+        .map(p => p.text)
+        .join("\n")
+        .trim();
+    }
+
     async function callGeminiModel(apiKey, preferredModel, payloadBody) {
       const cleanKey = apiKey.trim();
       const candidateModels = Array.from(new Set([
         preferredModel,
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gemini-2.0-flash",
         "gemini-3-flash-preview",
-        "gemini-flash-latest"
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-flash-latest",
+        "gemini-2.5-flash"
       ].filter(Boolean)));
 
+      const keyParam = encodeURIComponent(cleanKey);
       const aiStudioBase = {
         name: "aistudio",
-        url: m => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`
+        url: m => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${keyParam}`
       };
       const vertexBase = {
         name: "vertex",
-        url: m => `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(m)}:generateContent`
+        url: m => `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(m)}:generateContent?key=${keyParam}`
       };
-      // Both AIza... and newer AQ... Google AI Studio keys work on generativelanguage.googleapis.com first!
-      // Only fall back to aiplatform.googleapis.com (Vertex/Agent Platform) for non-AIza keys if AI Studio rejects them.
+      // Both AIza... and AQ... keys may belong to AI Studio OR Vertex AI Express Mode.
+      // Try AI Studio first, and if rejected (400 API_KEY_INVALID / 401 / 403), automatically fall back to Vertex Express.
       const bases = cleanKey.startsWith("AIza") ? [aiStudioBase] : [aiStudioBase, vertexBase];
+
+      const postJson = async (url, bodyObj) => {
+        return await fetchWithTimeout(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(bodyObj)
+        }, 25000);
+      };
 
       // Try cached working route first (only if key and preferred model match)
       if (workingGeminiRoute && workingGeminiRoute.apiKey === cleanKey && workingGeminiRoute.preferredModel === preferredModel) {
         try {
-          const res = await fetchWithTimeout(workingGeminiRoute.url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "x-goog-api-key": cleanKey },
-            body: JSON.stringify(payloadBody)
-          }, 25000);
-          if (res.ok) return { data: await res.json(), model: workingGeminiRoute.model };
+          const bodyToUse = workingGeminiRoute.stripMime && payloadBody?.generationConfig?.responseMimeType
+            ? { ...payloadBody, generationConfig: { ...payloadBody.generationConfig, responseMimeType: undefined } }
+            : payloadBody;
+          const res = await postJson(workingGeminiRoute.url, bodyToUse);
+          if (res.ok) return { data: await res.json(), model: workingGeminiRoute.model, host: workingGeminiRoute.host };
         } catch {}
         workingGeminiRoute = null;
       }
 
       let lastErr = "";
+      let sawInvalidKeyOnAll = true;
       for (const base of bases) {
         for (const model of candidateModels) {
           const url = base.url(model);
           try {
-            const res = await fetchWithTimeout(url, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", "x-goog-api-key": cleanKey },
-              body: JSON.stringify(payloadBody)
-            }, 25000);
+            let res = await postJson(url, payloadBody);
+            let stripMime = false;
+            if (!res.ok && res.status === 400 && payloadBody?.generationConfig?.responseMimeType) {
+              const firstErr = await res.text().catch(() => "");
+              if (/responseMimeType|response_mime_type|JSON mode|structured output/i.test(firstErr)) {
+                const relaxedBody = {
+                  ...payloadBody,
+                  generationConfig: { ...payloadBody.generationConfig }
+                };
+                delete relaxedBody.generationConfig.responseMimeType;
+                res = await postJson(url, relaxedBody);
+                stripMime = true;
+              } else {
+                lastErr = `HTTP 400 (${base.name}/${model}): ${firstErr.slice(0, 180)}`;
+                if (/User location is not supported/i.test(firstErr)) {
+                  throw new Error("تحریم منطقه‌ای گوگل (User location is not supported): فیلترشکن را روشن کنید یا از AvalAI استفاده کنید.");
+                }
+                if (/API_KEY_INVALID|API key not valid/i.test(firstErr)) {
+                  // Do NOT abort yet — AQ. keys may be Vertex Express keys that only work on aiplatform.googleapis.com
+                  break;
+                }
+                sawInvalidKeyOnAll = false;
+                continue;
+              }
+            }
             if (res.ok) {
-              workingGeminiRoute = { apiKey: cleanKey, preferredModel, url, model };
-              return { data: await res.json(), model };
+              workingGeminiRoute = { apiKey: cleanKey, preferredModel, url, model, host: base.name, stripMime };
+              return { data: await res.json(), model, host: base.name };
             }
             const errTxt = await res.text().catch(() => "");
             lastErr = `HTTP ${res.status} (${base.name}/${model}): ${errTxt.slice(0, 180)}`;
             if (/User location is not supported/i.test(errTxt)) {
               throw new Error("تحریم منطقه‌ای گوگل (User location is not supported): فیلترشکن را روشن کنید یا از AvalAI استفاده کنید.");
             }
-            if (/API_KEY_INVALID/i.test(errTxt)) {
-              throw new Error(`کلید API نامعتبر است: ${errTxt.slice(0, 140)}`);
-            }
-            // If this host returns 401/403 (e.g. API disabled on this endpoint), break inner model loop and try the next host
-            if (res.status === 401 || res.status === 403) {
+            if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(errTxt)) {
+              // Switch to next host (e.g. from generativelanguage to aiplatform)
               break;
             }
+            sawInvalidKeyOnAll = false;
+            // For 404 (model unavailable on this host) or 429 (quota on this model), try next candidate model
           } catch (e) {
             if (e.name === "AbortError") {
               lastErr = "اتصال به Gemini بیش از حد طول کشید (Timeout). فیلترشکن یا اینترنت را بررسی کنید.";
               throw new Error(lastErr);
             }
-            if (/تحریم منطقه‌ای|کلید API نامعتبر/.test(e.message || "")) throw e;
+            if (/تحریم منطقه‌ای/.test(e.message || "")) throw e;
+            sawInvalidKeyOnAll = false;
             lastErr = e.message || "خطای شبکه در اتصال به Gemini";
           }
         }
+      }
+      if (sawInvalidKeyOnAll && /API_KEY_INVALID|API key not valid|401|403/i.test(lastErr)) {
+        throw new Error(`کلید API روی هر دو سرور Google AI Studio و Vertex Express رد شد. کلید را بررسی کنید: ${lastErr}`);
       }
       throw new Error(lastErr || "مدل مناسبی در Gemini پاسخ نداد.");
     }
@@ -1393,7 +1443,7 @@ CREATE POLICY "Allow public read/write personal_os_data"
             "تست اتصال"
           );
         } else {
-          const preferred = (state.integrations.geminiModel || "gemini-2.5-flash").trim();
+          const preferred = (state.integrations.geminiModel || "gemini-3-flash-preview").trim();
           const out = await callGeminiModel(active.key, preferred, {
             systemInstruction: { parts: [{ text: pingSys }] },
             contents: [{ role: "user", parts: [{ text: "تست اتصال" }] }],
@@ -1420,7 +1470,7 @@ CREATE POLICY "Allow public read/write personal_os_data"
 
       // 1) Try Real LLM (OpenAI-Compatible like AvalAI/OpenRouter OR Google Gemini)
       if (activeAi.mode !== "none") {
-        const primaryModel = (state.integrations.geminiModel || "gemini-2.5-flash").trim();
+        const primaryModel = (state.integrations.geminiModel || "gemini-3-flash-preview").trim();
 
         const ctx = {
           today_iso: tehran.isoDate,
@@ -1511,7 +1561,7 @@ ${JSON.stringify(ctx)}`;
           } else {
             const out = await callGeminiModel(activeAi.key, primaryModel, payloadBody);
             usedModel = out.model;
-            rawReply = out.data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+            rawReply = extractGeminiText(out.data);
           }
           const parsed = parseAiJsonReply(rawReply);
           const actions = Array.isArray(parsed.actions) ? parsed.actions : (parsed.action ? [parsed.action] : []);
@@ -2506,11 +2556,13 @@ ${JSON.stringify(ctx)}`;
                   <div>
                     <label class="text-xs text-muted block mb-1">مدل Gemini</label>
                     <select id="int-gem-model" class="os-input" dir="ltr">
-                      <option value="gemini-2.5-flash" ${state.integrations.geminiModel === "gemini-2.5-flash" ? "selected" : ""}>gemini-2.5-flash (پیشنهادی و پایدار)</option>
-                      <option value="gemini-2.5-pro" ${state.integrations.geminiModel === "gemini-2.5-pro" ? "selected" : ""}>gemini-2.5-pro (قدرتمندترین)</option>
-                      <option value="gemini-2.0-flash" ${state.integrations.geminiModel === "gemini-2.0-flash" ? "selected" : ""}>gemini-2.0-flash</option>
-                      <option value="gemini-3-flash-preview" ${state.integrations.geminiModel === "gemini-3-flash-preview" ? "selected" : ""}>gemini-3-flash-preview</option>
-                      <option value="gemini-flash-latest" ${state.integrations.geminiModel === "gemini-flash-latest" ? "selected" : ""}>gemini-flash-latest</option>
+                      <option value="gemini-3-flash-preview" ${state.integrations.geminiModel === "gemini-3-flash-preview" ? "selected" : ""}>gemini-3-flash-preview (پیشنهادی — قوی و رایگان)</option>
+                      <option value="gemini-3.8-flash" ${state.integrations.geminiModel === "gemini-3.8-flash" ? "selected" : ""}>gemini-3.8-flash (جدیدترین و قوی‌ترین رایگان)</option>
+                      <option value="gemini-3.6-flash" ${state.integrations.geminiModel === "gemini-3.6-flash" ? "selected" : ""}>gemini-3.6-flash (پایدار و رایگان)</option>
+                      <option value="gemini-3.1-flash-lite" ${state.integrations.geminiModel === "gemini-3.1-flash-lite" ? "selected" : ""}>gemini-3.1-flash-lite (فوق‌سریع و رایگان)</option>
+                      <option value="gemini-3.5-flash-lite" ${state.integrations.geminiModel === "gemini-3.5-flash-lite" ? "selected" : ""}>gemini-3.5-flash-lite (سبک و رایگان)</option>
+                      <option value="gemini-3.1-pro-preview" ${state.integrations.geminiModel === "gemini-3.1-pro-preview" ? "selected" : ""}>gemini-3.1-pro-preview (حرفه‌ای — Vertex Express)</option>
+                      <option value="gemini-flash-latest" ${state.integrations.geminiModel === "gemini-flash-latest" ? "selected" : ""}>gemini-flash-latest (آخرین نسخه Flash)</option>
                     </select>
                   </div>
                 </div>
@@ -2830,7 +2882,7 @@ ${JSON.stringify(ctx)}`;
         state.integrations.syncRowId = (document.getElementById("int-sb-rowid")?.value || "").trim();
         state.integrations.aiProvider = document.getElementById("int-ai-provider")?.value || "gemini";
         state.integrations.geminiApiKey = (document.getElementById("int-gem-key")?.value || "").trim();
-        state.integrations.geminiModel = document.getElementById("int-gem-model")?.value || "gemini-2.5-flash";
+        state.integrations.geminiModel = document.getElementById("int-gem-model")?.value || "gemini-3-flash-preview";
         state.integrations.openaiBaseUrl = (document.getElementById("int-oai-url")?.value || "").trim();
         state.integrations.openaiApiKey = (document.getElementById("int-oai-key")?.value || "").trim();
         state.integrations.openaiModel = (document.getElementById("int-oai-model")?.value || "").trim();
